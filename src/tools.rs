@@ -1,0 +1,308 @@
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+
+pub const MAX_OUTPUT_CHARS: usize = 200_000;
+pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+pub const MAX_TIMEOUT_MS: u64 = 600_000;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ExecError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("shell '{0}' is not installed or not on PATH")]
+    MissingShell(String),
+    #[error("{0}")]
+    Io(String),
+}
+
+pub type Result<T> = std::result::Result<T, ExecError>;
+
+fn truncate(mut s: String) -> (String, bool) {
+    if s.chars().count() > MAX_OUTPUT_CHARS {
+        s = s.chars().take(MAX_OUTPUT_CHARS).collect();
+        (s, true)
+    } else {
+        (s, false)
+    }
+}
+
+/// Default shell for this platform: PowerShell on Windows, bash on
+/// Linux. Callers may pick another shell explicitly; there is no
+/// silent fallback when the chosen shell is missing.
+pub fn default_shell() -> &'static str {
+    if cfg!(windows) { "powershell" } else { "bash" }
+}
+
+/// Map a shell name to (program, leading args). The command itself
+/// is passed as one final argument, unchanged.
+fn shell_invocation(shell: &str) -> Result<(&'static str, &'static [&'static str])> {
+    match shell {
+        "powershell" => Ok(("powershell", &["-NoProfile", "-NonInteractive", "-Command"])),
+        "pwsh" => Ok(("pwsh", &["-NoProfile", "-NonInteractive", "-Command"])),
+        "cmd" => Ok(("cmd", &["/C"])),
+        "bash" => Ok(("bash", &["-c"])),
+        "sh" => Ok(("sh", &["-c"])),
+        other => Err(ExecError::Invalid(format!(
+            "shell must be powershell, pwsh, cmd, bash or sh, got '{other}'"
+        ))),
+    }
+}
+
+/// exec.run: run one command in the local shell and return stdout,
+/// stderr and exit code unchanged. State-changing class tool: the
+/// gateway approval gate applies. On timeout the child is killed
+/// and partial output is returned with `timed_out: true` and
+/// `exit_code: null`.
+pub async fn run(
+    command: &str,
+    cwd: Option<&str>,
+    timeout_ms: Option<u64>,
+    shell: Option<&str>,
+) -> Result<Value> {
+    if command.trim().is_empty() {
+        return Err(ExecError::Invalid("command must not be empty".to_string()));
+    }
+    let timeout_ms = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+    if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
+        return Err(ExecError::Invalid(format!(
+            "timeout_ms must be between 1 and {MAX_TIMEOUT_MS}, got {timeout_ms}"
+        )));
+    }
+    let shell_name: &str = match shell {
+        Some(s) => s,
+        None => default_shell(),
+    };
+    let (program, lead_args) = shell_invocation(shell_name)?;
+    if let Some(dir) = cwd {
+        let p = Path::new(dir);
+        if !p.is_dir() {
+            return Err(ExecError::Invalid(format!(
+                "cwd is not an existing directory: {dir}"
+            )));
+        }
+    }
+
+    let mut cmd = Command::new(program);
+    cmd.args(lead_args)
+        .arg(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+
+    let started = Instant::now();
+    let mut child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ExecError::MissingShell(shell_name.to_string())
+        } else {
+            ExecError::Io(format!("failed to run {program}: {e}"))
+        }
+    })?;
+    let mut stdout_pipe = child.stdout.take().expect("stdout piped");
+    let mut stderr_pipe = child.stderr.take().expect("stderr piped");
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf).await;
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf).await;
+        buf
+    });
+
+    let timeout = Duration::from_millis(timeout_ms);
+    let (exit_code, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => (status.code(), false),
+        Ok(Err(e)) => return Err(ExecError::Io(format!("failed waiting for {program}: {e}"))),
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            (None, true)
+        }
+    };
+    let stdout_bytes = stdout_task.await.unwrap_or_default();
+    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    let (stdout, t1) = truncate(String::from_utf8_lossy(&stdout_bytes).into_owned());
+    let (stderr, t2) = truncate(String::from_utf8_lossy(&stderr_bytes).into_owned());
+
+    Ok(json!({
+        "shell": shell_name,
+        "cwd": cwd,
+        "exit_code": exit_code,
+        "stdout": stdout,
+        "stderr": stderr,
+        "timed_out": timed_out,
+        "timeout_ms": timeout_ms,
+        "duration_ms": started.elapsed().as_millis() as u64,
+        "truncated": t1 || t2,
+    }))
+}
+
+fn executable_candidates(name: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let has_sep = name.contains('/') || name.contains('\\');
+    let bases: Vec<PathBuf> = if has_sep {
+        vec![PathBuf::from(name)]
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join(name))
+            .collect()
+    };
+    for base in bases {
+        if base.is_file() {
+            out.push(base.clone());
+        }
+        // Windows: also try PATHEXT extensions when the name has none.
+        if cfg!(windows) && base.extension().is_none() {
+            let pathext =
+                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+            for ext in pathext.split(';').filter(|e| !e.is_empty()) {
+                let candidate = base.with_extension(ext.trim_start_matches('.'));
+                if candidate.is_file() {
+                    out.push(candidate);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// exec.which: look a program name up on PATH (PATHEXT included on
+/// Windows) and report every match in PATH order. Read-only.
+pub fn which(name: &str) -> Result<Value> {
+    if name.trim().is_empty() {
+        return Err(ExecError::Invalid("name must not be empty".to_string()));
+    }
+    let matches: Vec<String> = executable_candidates(name)
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    Ok(json!({
+        "name": name,
+        "found": !matches.is_empty(),
+        "path": matches.first(),
+        "matches": matches,
+    }))
+}
+
+/// exec.env: report environment variables of this module process.
+/// With `name`, only that variable; without, all of them sorted by
+/// name. Values can contain secrets, so this is a state-changing
+/// class tool for approval purposes even though it only reads.
+pub fn env(name: Option<&str>) -> Result<Value> {
+    match name {
+        Some(key) => {
+            if key.trim().is_empty() {
+                return Err(ExecError::Invalid("name must not be empty".to_string()));
+            }
+            Ok(json!({
+                "name": key,
+                "present": std::env::var_os(key).is_some(),
+                "value": std::env::var(key).ok(),
+            }))
+        }
+        None => {
+            let mut vars: Vec<(String, String)> = std::env::vars().collect();
+            vars.sort_by(|a, b| a.0.cmp(&b.0));
+            let map: serde_json::Map<String, Value> = vars
+                .into_iter()
+                .map(|(k, v)| (k, Value::String(v)))
+                .collect();
+            Ok(json!({ "variables": map }))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn run_echo_returns_stdout_and_exit_code() {
+        let (shell, command) = if cfg!(windows) {
+            ("powershell", "Write-Output joons-exec-ok")
+        } else {
+            ("bash", "echo joons-exec-ok")
+        };
+        let v = run(command, None, Some(30_000), Some(shell)).await.unwrap();
+        assert_eq!(v["exit_code"], json!(0), "{v}");
+        assert!(
+            v["stdout"].as_str().unwrap().contains("joons-exec-ok"),
+            "{v}"
+        );
+        assert_eq!(v["timed_out"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn run_nonzero_exit_is_reported_not_hidden() {
+        let (shell, command) = if cfg!(windows) {
+            ("cmd", "exit 3")
+        } else {
+            ("sh", "exit 3")
+        };
+        let v = run(command, None, Some(30_000), Some(shell)).await.unwrap();
+        assert_eq!(v["exit_code"], json!(3), "{v}");
+    }
+
+    #[tokio::test]
+    async fn run_timeout_kills_and_reports() {
+        let (shell, command) = if cfg!(windows) {
+            ("powershell", "Start-Sleep -Seconds 30")
+        } else {
+            ("sh", "sleep 30")
+        };
+        let v = run(command, None, Some(300), Some(shell)).await.unwrap();
+        assert_eq!(v["timed_out"], json!(true), "{v}");
+        assert_eq!(v["exit_code"], Value::Null, "{v}");
+    }
+
+    #[tokio::test]
+    async fn run_rejects_bad_inputs() {
+        assert!(run("  ", None, None, None).await.is_err());
+        assert!(run("echo x", None, Some(0), None).await.is_err());
+        assert!(
+            run("echo x", None, Some(MAX_TIMEOUT_MS + 1), None)
+                .await
+                .is_err()
+        );
+        assert!(run("echo x", None, None, Some("fish")).await.is_err());
+        assert!(
+            run(
+                "echo x",
+                Some("Z:/definitely/not/here-joons-exec"),
+                None,
+                None
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn which_finds_shell_and_misses_unknown() {
+        let shell = default_shell();
+        let v = which(shell).unwrap();
+        assert_eq!(v["found"], json!(true), "{v}");
+        let v = which("joons-exec-no-such-program-xyz").unwrap();
+        assert_eq!(v["found"], json!(false), "{v}");
+        assert!(which("").is_err());
+    }
+
+    #[test]
+    fn env_named_lookup() {
+        // PATH is set in every test environment we support.
+        let v = env(Some("PATH")).unwrap();
+        assert_eq!(v["present"], json!(true), "{v}");
+        let v = env(Some("JOONS_EXEC_NO_SUCH_VAR_XYZ")).unwrap();
+        assert_eq!(v["present"], json!(false), "{v}");
+    }
+}

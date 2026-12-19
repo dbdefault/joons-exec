@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "args": [
+    "serve"
+  ],
+  "contracts": [
+    {
+      "tool": "exec.run",
+      "metadata_only": true,
+      "arguments": {},
+      "schema": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string",
+            "description": "Command line, passed to the shell unchanged"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Working directory (must exist)"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "Kill after this many milliseconds (default 60000, max 600000)"
+          },
+          "shell": {
+            "type": "string",
+            "description": "powershell, pwsh, cmd, bash or sh (default: powershell on Windows, bash on Linux)"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "tool": "exec.which",
+      "arguments": {},
+      "output_schema": {
+        "type": "object",
+        "required": [
+          "ok",
+          "probe",
+          "tool"
+        ],
+        "properties": {
+          "ok": {
+            "const": true
+          },
+          "probe": {
+            "const": true
+          },
+          "tool": {
+            "const": "exec.which"
+          }
+        }
+      }
+    },
+    {
+      "tool": "exec.env",
+      "metadata_only": true,
+      "arguments": {},
+      "schema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Variable name; omit for all variables"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    }
+  ]
+}
