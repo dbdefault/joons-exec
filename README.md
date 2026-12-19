@@ -1,0 +1,64 @@
+# JOONS Exec 261219
+
+JOONS 3.0 command execution module. The local shell does the
+work; this Rust module only starts it with explicit arguments and
+returns stdout, stderr and exit code unchanged. No command
+rewriting, filtering, ranking or judging of results.
+
+This module always executes on the machine it runs on. Remote
+routing (`target_pc`) is injected by the JOONS 3.0 gateway, not
+handled here. It replaces the JOONS 2.0 `exec.run` / `aside.repl`
+path once the gateway routes to it.
+
+## Tools
+
+| Tool | Shell / program | Notes |
+| --- | --- | --- |
+| `exec.run` | powershell / pwsh / cmd / bash / sh | Approval required. Default shell: powershell on Windows, bash on Linux |
+| `exec.which` | PATH lookup (PATHEXT on Windows) | Read-only. Every match, in PATH order |
+| `exec.env` | module process environment | Approval required (values can contain secrets) |
+
+`exec.run` arguments: `command` (required, passed to the shell
+unchanged as one argument), `cwd` (must be an existing
+directory), `timeout_ms` (default 60000, max 600000; on timeout
+the child is killed and partial output returns with
+`timed_out: true` and `exit_code: null`), `shell` (one of
+`powershell`, `pwsh`, `cmd`, `bash`, `sh`). A missing shell is an
+explicit error naming it, never a silent substitute. Stdin is
+closed; stdout/stderr are capped at 200000 characters each with a
+`truncated` flag. The result carries `shell`, `cwd`, `exit_code`,
+`stdout`, `stderr`, `timed_out`, `timeout_ms`, `duration_ms` and
+`truncated`. The command text itself is not echoed back.
+
+## Run
+
+```text
+joons-exec serve                       # MCP over stdio
+joons-exec run "echo hello"
+joons-exec run "git status" --cwd C:\AI_work --timeout-ms 30000 --shell powershell
+joons-exec which git
+joons-exec env PATH
+```
+
+## Develop
+
+Rust edition 2024, MIT, English documentation. See
+[STANDARD.md](STANDARD.md) and [AGENTS.md](AGENTS.md).
+
+```text
+cargo fmt --all --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked
+```
+
+## Mixed tool contracts
+
+State-changing tools (`exec.run`, `exec.env`) are declared
+`metadata_only` in `module.json` with their exact `input_schema`;
+live annotations set readOnlyHint false and destructiveHint true,
+and probes never invoke them. The read-only tool answers
+`JOONS_CONTRACT_PROBE=1` with an isolated probe response and
+executes nothing. Run `joons-developer check --server
+target/release/joons-exec --contract exec.contract.json --module
+module.json` (append `.exe` on Windows).
