@@ -1,0 +1,71 @@
+{
+  "args": [
+    "serve"
+  ],
+  "executable": "joons-exec",
+  "module": "JOONS Exec 261219",
+  "product": "JOONS 3.0",
+  "repository": "dbdefault/joons-exec",
+  "revision": "261219",
+  "schema_version": 1,
+  "targets": [
+    "windows-x86_64",
+    "linux-x86_64"
+  ],
+  "tools": [
+    {
+      "category": "Exec/Run",
+      "description": "Run one command in the local shell; stdout, stderr and exit code unchanged. Requires user approval.",
+      "id": "exec.run",
+      "metadata_only": true,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string",
+            "description": "Command line, passed to the shell unchanged"
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Working directory (must exist)"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "description": "Kill after this many milliseconds (default 60000, max 600000)"
+          },
+          "shell": {
+            "type": "string",
+            "description": "powershell, pwsh, cmd, bash or sh (default: powershell on Windows, bash on Linux)"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "category": "Exec/Lookup",
+      "description": "Look a program name up on PATH and report every match in PATH order.",
+      "id": "exec.which"
+    },
+    {
+      "category": "Exec/Env",
+      "description": "Report environment variables (one by name, or all). Requires user approval.",
+      "id": "exec.env",
+      "metadata_only": true,
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Variable name; omit for all variables"
+          }
+        },
+        "required": [],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "transport": "stdio"
+}
