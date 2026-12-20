@@ -1,5 +1,15 @@
 # JOONS Exec 261219
 
+## Maintainer quick start
+
+Read the [standalone maintenance manual](MAINTENANCE.md) for exact MCP
+fields, output, shell behavior, safe probes, troubleshooting, tests, upgrades
+and rollback; read [AGENTS.md](AGENTS.md) before changes. With an authorized
+build, `joons-exec which joons-exec-no-such-program-xyz` is a synthetic
+read-only lookup. Never use `env` to diagnose by dumping secrets. Approval
+for command execution and environment reads belongs to the gateway, not
+this standalone executable.
+
 JOONS 3.0 command execution module. The local shell does the
 work; this Rust module only starts it with explicit arguments and
 returns stdout, stderr and exit code unchanged. No command
