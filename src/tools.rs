@@ -35,6 +35,12 @@ async fn drain(
     Ok(())
 }
 
+fn decode_output(bytes: Vec<u8>) -> (String, bool) {
+    let text = String::from_utf8(bytes)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+    truncate(text)
+}
+
 fn truncate(mut s: String) -> (String, bool) {
     if let Some((end, _)) = s.char_indices().nth(MAX_OUTPUT_CHARS) {
         s.truncate(end);
@@ -142,20 +148,21 @@ pub async fn run(
             (None, true)
         }
     };
-    let (stdout, t1) = truncate(String::from_utf8_lossy(&stdout_bytes).into_owned());
-    let (stderr, t2) = truncate(String::from_utf8_lossy(&stderr_bytes).into_owned());
+    let (stdout, t1) = decode_output(stdout_bytes);
+    let (stderr, t2) = decode_output(stderr_bytes);
 
-    Ok(json!({
+    let mut result = json!({
         "shell": shell_name,
         "cwd": cwd,
         "exit_code": exit_code,
-        "stdout": stdout,
-        "stderr": stderr,
         "timed_out": timed_out,
         "timeout_ms": timeout_ms,
         "duration_ms": started.elapsed().as_millis() as u64,
         "truncated": t1 || t2,
-    }))
+    });
+    result["stdout"] = Value::String(stdout);
+    result["stderr"] = Value::String(stderr);
+    Ok(result)
 }
 
 fn executable_candidates(name: &str) -> Vec<PathBuf> {
@@ -314,6 +321,31 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[test]
+    fn output_decoding_keeps_text_boundaries_and_reuses_valid_input() {
+        for bytes in [
+            b"".to_vec(),
+            b"ascii".to_vec(),
+            "한글😄".as_bytes().to_vec(),
+            b"bad\xff\xe2\x82".to_vec(),
+        ] {
+            let expected = String::from_utf8_lossy(&bytes).into_owned();
+            assert_eq!(decode_output(bytes), (expected, false));
+        }
+        let text = "한".repeat(MAX_OUTPUT_CHARS);
+        assert_eq!(
+            decode_output(text.as_bytes().to_vec()),
+            (text.clone(), false)
+        );
+        let mut over = text.as_bytes().to_vec();
+        over.push(0xff);
+        assert_eq!(decode_output(over), (text, true));
+        let bytes = b"text".to_vec();
+        let input = bytes.as_ptr();
+        let (out, _) = decode_output(bytes);
+        assert_eq!(out.as_ptr(), input);
     }
 
     #[test]
