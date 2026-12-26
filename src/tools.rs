@@ -22,9 +22,22 @@ pub enum ExecError {
 
 pub type Result<T> = std::result::Result<T, ExecError>;
 
+async fn drain(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+    bytes: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    // Four bytes per Unicode scalar plus one byte to detect overflow.
+    (&mut *stream)
+        .take((MAX_OUTPUT_CHARS * 4 + 1) as u64)
+        .read_to_end(bytes)
+        .await?;
+    tokio::io::copy(stream, &mut tokio::io::sink()).await?;
+    Ok(())
+}
+
 fn truncate(mut s: String) -> (String, bool) {
-    if s.chars().count() > MAX_OUTPUT_CHARS {
-        s = s.chars().take(MAX_OUTPUT_CHARS).collect();
+    if let Some((end, _)) = s.char_indices().nth(MAX_OUTPUT_CHARS) {
+        s.truncate(end);
         (s, true)
     } else {
         (s, false)
@@ -108,29 +121,27 @@ pub async fn run(
     })?;
     let mut stdout_pipe = child.stdout.take().expect("stdout piped");
     let mut stderr_pipe = child.stderr.take().expect("stderr piped");
-    let stdout_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf).await;
-        buf
-    });
-    let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buf).await;
-        buf
-    });
-
+    // Descendants may inherit the pipes after the immediate shell exits.
+    // Keep bytes already read when the shared deadline cancels the readers.
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    let work = async {
+        tokio::try_join!(
+            child.wait(),
+            drain(&mut stdout_pipe, &mut stdout_bytes),
+            drain(&mut stderr_pipe, &mut stderr_bytes),
+        )
+    };
     let timeout = Duration::from_millis(timeout_ms);
-    let (exit_code, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(status)) => (status.code(), false),
-        Ok(Err(e)) => return Err(ExecError::Io(format!("failed waiting for {program}: {e}"))),
+    let (exit_code, timed_out) = match tokio::time::timeout(timeout, work).await {
+        Ok(Ok((status, (), ()))) => (status.code(), false),
+        Ok(Err(e)) => return Err(ExecError::Io(format!("failed collecting {program}: {e}"))),
         Err(_) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
             (None, true)
         }
     };
-    let stdout_bytes = stdout_task.await.unwrap_or_default();
-    let stderr_bytes = stderr_task.await.unwrap_or_default();
     let (stdout, t1) = truncate(String::from_utf8_lossy(&stdout_bytes).into_owned());
     let (stderr, t2) = truncate(String::from_utf8_lossy(&stderr_bytes).into_owned());
 
@@ -254,14 +265,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bounded_drain_preserves_utf8_prefix_and_consumes_excess() {
+        let text = "🌐".repeat(MAX_OUTPUT_CHARS + 10);
+        let mut stream = text.as_bytes();
+        let mut bytes = Vec::new();
+        drain(&mut stream, &mut bytes).await.unwrap();
+        assert!(stream.is_empty());
+        assert_eq!(bytes.len(), MAX_OUTPUT_CHARS * 4 + 1);
+        let (prefix, clipped) = truncate(String::from_utf8_lossy(&bytes).into_owned());
+        assert!(clipped);
+        assert_eq!(prefix, &text[..MAX_OUTPUT_CHARS * 4]);
+    }
+
+    #[tokio::test]
     async fn run_timeout_kills_and_reports() {
         let (shell, command) = if cfg!(windows) {
             ("powershell", "Start-Sleep -Seconds 30")
         } else {
-            ("sh", "sleep 30")
+            ("sh", "printf partial; sleep 6")
         };
         let v = run(command, None, Some(300), Some(shell)).await.unwrap();
         assert_eq!(v["timed_out"], json!(true), "{v}");
+        #[cfg(unix)]
+        {
+            assert_eq!(v["stdout"], "partial");
+            assert!(v["duration_ms"].as_u64().unwrap() < 5000);
+        }
         assert_eq!(v["exit_code"], Value::Null, "{v}");
     }
 

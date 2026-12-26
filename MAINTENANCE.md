@@ -20,7 +20,7 @@ function and is not an input to this server.
    `which`, `env`, and `serve`. CLI wrapper success prints JSON and exits
    successfully even if the command's `exit_code` is nonzero; inspect it.
 4. For an isolated contract probe, set `JOONS_CONTRACT_PROBE=1` on the server
-   process and call `exec.which` with `{}`. Its structured result is
+   process and call `exec.which` with `{"name":"fixture"}`. Its structured result is
    `{"ok":true,"probe":true,"tool":"exec.which","note":"isolated contract probe; no command executed"}`.
    No PATH lookup occurs. This is not a live integration test. Probe mode
    does not intercept `exec.run` or `exec.env`; never call them without approval.
@@ -63,8 +63,7 @@ the target. Windows lookup also tries `PATHEXT`, defaulting to
 ## MCP contract
 
 Arguments are objects and schemas declare `additionalProperties: false`.
-Read-only `exec.which` advertises an empty required list for isolated probes,
-but live dispatch still requires `name`. `exec.run` and `exec.env` are
+Read-only `exec.which` requires a string `name` for probes and live calls. Unknown keys and malformed optional strings are rejected. `exec.run` and `exec.env` are
 metadata-only in the contract and annotated destructive/non-read-only for
 gateway approval; `exec.which` is annotated read-only/idempotent. All are
 annotated `openWorldHint:false`, which is not a network restriction.
@@ -92,11 +91,10 @@ null, not the resolved inherited directory), `exit_code` (integer or null),
 as a separate field, but the command or shell can itself print it. A nonzero
 child exit remains a normal structured result.
 
-Stdin is closed. Output bytes are collected, lossily decoded as UTF-8, and
-then truncated to 200,000 characters per stream: the cap does not bound memory.
+Stdin is closed. Each reader keeps up to 800,001 bytes and drains excess bytes without retaining them. Output is decoded as UTF-8 with replacement and limited to 200,000 characters per stream.
 On timeout the immediate child is killed and waited for; the result has
 `timed_out:true` and `exit_code:null`. The code does not guarantee descendant
-termination; descendants holding output pipes can delay completion. Partial
+termination. The deadline also covers output collection, so the returned text can be incomplete on timeout even if truncated is false. Partial
 effects may persist. Do not assume a timed-out action did not happen or retry
 without checking.
 

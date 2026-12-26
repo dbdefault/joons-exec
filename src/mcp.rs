@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use rmcp::model::{
@@ -102,11 +101,8 @@ impl ExecServer {
         TOOLS
             .iter()
             .map(|def| {
-                let mut tool = Tool::new(
-                    def.name,
-                    def.description,
-                    schema(def.props, if def.read_only { &[] } else { def.required }),
-                );
+                let mut tool =
+                    Tool::new(def.name, def.description, schema(def.props, def.required));
                 tool.annotations = Some(annotations(def.read_only));
                 tool
             })
@@ -114,14 +110,48 @@ impl ExecServer {
     }
 }
 
-fn arg<'a>(args: &'a BTreeMap<String, Value>, name: &str) -> Result<&'a str, ErrorData> {
+fn arg<'a>(args: &'a Map<String, Value>, name: &str) -> Result<&'a str, ErrorData> {
     args.get(name)
         .and_then(Value::as_str)
         .ok_or_else(|| ErrorData::invalid_params(format!("missing string argument '{name}'"), None))
 }
 
-fn opt_arg<'a>(args: &'a BTreeMap<String, Value>, name: &str) -> Option<&'a str> {
-    args.get(name).and_then(Value::as_str)
+fn opt_arg<'a>(args: &'a Map<String, Value>, name: &str) -> Result<Option<&'a str>, ErrorData> {
+    args.get(name).map(|_| arg(args, name)).transpose()
+}
+
+fn validate_keys(tool: &str, args: &Map<String, Value>) -> Result<(), ErrorData> {
+    if let Some(def) = TOOLS.iter().find(|def| def.name == tool)
+        && args
+            .keys()
+            .any(|key| !def.props.iter().any(|(name, _, _)| name == key))
+    {
+        return Err(ErrorData::invalid_params("unsupported argument", None));
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_filters_never_become_omissions() {
+    let mut args = Map::new();
+    assert_eq!(opt_arg(&args, "name").unwrap(), None);
+    for key in ["name", "cwd", "shell"] {
+        for invalid in [Value::Null, json!(123), json!(false), json!([])] {
+            args.insert(key.into(), invalid);
+            assert!(opt_arg(&args, key).is_err());
+        }
+        args.insert(key.into(), json!("fixture"));
+        assert_eq!(opt_arg(&args, key).unwrap(), Some("fixture"));
+        args.clear();
+    }
+    args.insert("nam".into(), json!("fixture"));
+    assert!(validate_keys("exec.env", &args).is_err());
+    let tool = ExecServer
+        .tools()
+        .into_iter()
+        .find(|t| t.name == "exec.which")
+        .unwrap();
+    assert_eq!(tool.input_schema["required"], json!(["name"]));
 }
 
 fn map_err(e: ExecError) -> ErrorData {
@@ -153,8 +183,11 @@ impl ServerHandler for ExecServer {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let args: BTreeMap<String, Value> =
-            request.arguments.unwrap_or_default().into_iter().collect();
+        let args = request.arguments.unwrap_or_default();
+        validate_keys(request.name.as_ref(), &args)?;
+        if request.name == "exec.which" {
+            arg(&args, "name")?;
+        }
         if TOOLS
             .iter()
             .any(|d| d.name == request.name.as_ref() && d.read_only)
@@ -175,14 +208,14 @@ impl ServerHandler for ExecServer {
                 };
                 tools::run(
                     arg(&args, "command")?,
-                    opt_arg(&args, "cwd"),
+                    opt_arg(&args, "cwd")?,
                     timeout_ms,
-                    opt_arg(&args, "shell"),
+                    opt_arg(&args, "shell")?,
                 )
                 .await
             }
             "exec.which" => tools::which(arg(&args, "name")?),
-            "exec.env" => tools::env(opt_arg(&args, "name")),
+            "exec.env" => tools::env(opt_arg(&args, "name")?),
             other => {
                 return Err(ErrorData::invalid_params(
                     format!("unknown tool '{other}'"),

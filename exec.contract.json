@@ -36,7 +36,7 @@
     },
     {
       "tool": "exec.which",
-      "arguments": {},
+      "arguments": {"name": "fixture"},
       "output_schema": {
         "type": "object",
         "required": [
