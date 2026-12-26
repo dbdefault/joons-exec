@@ -55,7 +55,7 @@ struct ToolDef {
 const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "exec.run",
-        description: "Run one command in the local shell; stdout, stderr and exit code unchanged. Requires user approval.",
+        description: "Run one approved command in the local shell. Each output stream is limited to 200,000 characters. Check exit_code, truncated and timed_out. The deadline includes output collection.",
         props: &[
             (
                 "command",

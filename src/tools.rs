@@ -66,8 +66,8 @@ fn shell_invocation(shell: &str) -> Result<(&'static str, &'static [&'static str
     }
 }
 
-/// exec.run: run one command in the local shell and return stdout,
-/// stderr and exit code unchanged. State-changing class tool: the
+/// Run a local shell command and report bounded text and the exit code.
+/// For this state-changing tool the
 /// gateway approval gate applies. On timeout the child is killed
 /// and partial output is returned with `timed_out: true` and
 /// `exit_code: null`.

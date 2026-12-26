@@ -2,8 +2,8 @@
 //!
 //! Command execution module. The local shell (PowerShell or cmd on
 //! Windows, bash or sh on Linux) does the work; this module only
-//! starts it with explicit arguments and returns stdout, stderr
-//! and exit code unchanged. No command rewriting, filtering,
+//! starts it with explicit arguments and returns bounded stdout
+//! and stderr with the exit code. No command rewriting, filtering,
 //! ranking or judging. Remote routing (`target_pc`) is injected
 //! by the gateway; this module always executes locally.
 

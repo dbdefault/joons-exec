@@ -12,7 +12,7 @@ this standalone executable.
 
 JOONS 3.0 command execution module. The local shell does the
 work; this Rust module only starts it with explicit arguments and
-returns stdout, stderr and exit code unchanged. No command
+reports the exit code and bounded stdout and stderr. No command
 rewriting, filtering, ranking or judging of results.
 
 This module always executes on the machine it runs on. Remote
@@ -38,7 +38,7 @@ explicit error naming it, never a silent substitute. Stdin is
 closed; stdout/stderr are capped at 200000 characters each with a
 `truncated` flag. The result carries `shell`, `cwd`, `exit_code`,
 `stdout`, `stderr`, `timed_out`, `timeout_ms`, `duration_ms` and
-`truncated`. The command text itself is not echoed back.
+`truncated`. The deadline includes output collection. On timeout, output can be partial even when `truncated` is false. The command itself is omitted from the result.
 
 ## Run
 
