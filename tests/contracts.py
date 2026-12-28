@@ -48,6 +48,7 @@ def test_server():
             assert result["result"]["structuredContent"]["probe"] is True
             desc = catalog["exec.run"]["description"]
             assert "200,000" in desc and "timed_out" in desc and "truncated" in desc
+            assert "encoding_lossy" in desc
             proc.stdin.close()
             assert proc.wait(timeout=10) == 0
         assert not list(Path(tmp).iterdir())

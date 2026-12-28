@@ -35,10 +35,13 @@ async fn drain(
     Ok(())
 }
 
-fn decode_output(bytes: Vec<u8>) -> (String, bool) {
-    let text = String::from_utf8(bytes)
-        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
-    truncate(text)
+fn decode_output(bytes: Vec<u8>) -> (String, bool, bool) {
+    let (text, lossy) = match String::from_utf8(bytes) {
+        Ok(text) => (text, false),
+        Err(err) => (String::from_utf8_lossy(err.as_bytes()).into_owned(), true),
+    };
+    let (text, truncated) = truncate(text);
+    (text, truncated, lossy)
 }
 
 fn truncate(mut s: String) -> (String, bool) {
@@ -58,7 +61,9 @@ pub fn default_shell() -> &'static str {
 }
 
 /// Map a shell name to (program, leading args). The command itself
-/// is passed as one final argument, unchanged.
+/// is passed as one final argument. PowerShell, pwsh and cmd receive
+/// a UTF-8 encoding prefix so redirected stdout/stderr are not left
+/// on the Windows OEM/ANSI code page.
 fn shell_invocation(shell: &str) -> Result<(&'static str, &'static [&'static str])> {
     match shell {
         "powershell" => Ok(("powershell", &["-NoProfile", "-NonInteractive", "-Command"])),
@@ -69,6 +74,30 @@ fn shell_invocation(shell: &str) -> Result<(&'static str, &'static [&'static str
         other => Err(ExecError::Invalid(format!(
             "shell must be powershell, pwsh, cmd, bash or sh, got '{other}'"
         ))),
+    }
+}
+
+/// UTF-8 without BOM. Windows PowerShell 5.1 otherwise writes
+/// redirected streams in the OEM/ANSI code page (CP949 on Korean
+/// Windows), which UTF-8 decoding then garbles.
+const POWERSHELL_UTF8_PREFIX: &str = "$OutputEncoding = [Console]::InputEncoding = [Console]::OutputEncoding = (New-Object System.Text.UTF8Encoding $false); ";
+
+/// Prefix native Windows shells so console and pipeline output use
+/// UTF-8. The caller's command text is appended unchanged.
+fn wrap_shell_command(shell: &str, command: &str) -> String {
+    match shell {
+        "powershell" | "pwsh" => {
+            let mut wrapped = String::with_capacity(POWERSHELL_UTF8_PREFIX.len() + command.len());
+            wrapped.push_str(POWERSHELL_UTF8_PREFIX);
+            wrapped.push_str(command);
+            wrapped
+        }
+        "cmd" => {
+            let mut wrapped = String::from("chcp 65001>nul & ");
+            wrapped.push_str(command);
+            wrapped
+        }
+        _ => command.to_string(),
     }
 }
 
@@ -106,9 +135,10 @@ pub async fn run(
         }
     }
 
+    let wrapped = wrap_shell_command(shell_name, command);
     let mut cmd = Command::new(program);
     cmd.args(lead_args)
-        .arg(command)
+        .arg(&wrapped)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -148,8 +178,8 @@ pub async fn run(
             (None, true)
         }
     };
-    let (stdout, t1) = decode_output(stdout_bytes);
-    let (stderr, t2) = decode_output(stderr_bytes);
+    let (stdout, t1, l1) = decode_output(stdout_bytes);
+    let (stderr, t2, l2) = decode_output(stderr_bytes);
 
     let mut result = json!({
         "shell": shell_name,
@@ -159,6 +189,7 @@ pub async fn run(
         "timeout_ms": timeout_ms,
         "duration_ms": started.elapsed().as_millis() as u64,
         "truncated": t1 || t2,
+        "encoding_lossy": l1 || l2,
     });
     result["stdout"] = Value::String(stdout);
     result["stderr"] = Value::String(stderr);
@@ -258,6 +289,7 @@ mod tests {
             "{v}"
         );
         assert_eq!(v["timed_out"], json!(false));
+        assert_eq!(v["encoding_lossy"], json!(false), "{v}");
     }
 
     #[tokio::test]
@@ -329,23 +361,85 @@ mod tests {
             b"".to_vec(),
             b"ascii".to_vec(),
             "한글😄".as_bytes().to_vec(),
-            b"bad\xff\xe2\x82".to_vec(),
         ] {
-            let expected = String::from_utf8_lossy(&bytes).into_owned();
-            assert_eq!(decode_output(bytes), (expected, false));
+            let expected = String::from_utf8(bytes.clone()).unwrap();
+            assert_eq!(decode_output(bytes), (expected, false, false));
         }
+        let invalid = b"bad\xff\xe2\x82".to_vec();
+        let expected = String::from_utf8_lossy(&invalid).into_owned();
+        assert_eq!(decode_output(invalid), (expected, false, true));
         let text = "한".repeat(MAX_OUTPUT_CHARS);
         assert_eq!(
             decode_output(text.as_bytes().to_vec()),
-            (text.clone(), false)
+            (text.clone(), false, false)
         );
         let mut over = text.as_bytes().to_vec();
         over.push(0xff);
-        assert_eq!(decode_output(over), (text, true));
+        assert_eq!(decode_output(over), (text, true, true));
         let bytes = b"text".to_vec();
         let input = bytes.as_ptr();
-        let (out, _) = decode_output(bytes);
+        let (out, _, lossy) = decode_output(bytes);
+        assert!(!lossy);
         assert_eq!(out.as_ptr(), input);
+    }
+
+    #[test]
+    fn windows_shells_prefix_utf8_encoding_and_keep_the_caller_command() {
+        let command = "Write-Output '한국어시험0528'";
+        for shell in ["powershell", "pwsh"] {
+            let wrapped = wrap_shell_command(shell, command);
+            assert!(
+                wrapped.starts_with(POWERSHELL_UTF8_PREFIX),
+                "{shell}: {wrapped}"
+            );
+            assert!(wrapped.contains("[Console]::OutputEncoding"), "{wrapped}");
+            assert!(wrapped.contains("[Console]::InputEncoding"), "{wrapped}");
+            assert!(wrapped.contains("$OutputEncoding"), "{wrapped}");
+            assert!(wrapped.contains("UTF8Encoding $false"), "{wrapped}");
+            assert!(wrapped.ends_with(command), "{wrapped}");
+        }
+        let cmd = wrap_shell_command("cmd", "echo 한국어시험0528");
+        assert!(cmd.starts_with("chcp 65001>nul & "), "{cmd}");
+        assert!(cmd.ends_with("echo 한국어시험0528"), "{cmd}");
+        assert_eq!(
+            wrap_shell_command("bash", "printf '%s' '한국어시험0528'"),
+            "printf '%s' '한국어시험0528'"
+        );
+        assert_eq!(wrap_shell_command("sh", "echo ok"), "echo ok");
+    }
+
+    #[tokio::test]
+    async fn run_preserves_korean_utf8_and_reports_clean_encoding() {
+        let (shell, command) = if cfg!(windows) {
+            ("powershell", "Write-Output '한국어시험0528'")
+        } else {
+            ("bash", "printf '%s\\n' '한국어시험0528'")
+        };
+        let v = run(command, None, Some(30_000), Some(shell)).await.unwrap();
+        assert_eq!(v["exit_code"], json!(0), "{v}");
+        assert!(
+            v["stdout"].as_str().unwrap().contains("한국어시험0528"),
+            "{v}"
+        );
+        assert_eq!(v["encoding_lossy"], json!(false), "{v}");
+        assert_eq!(v["truncated"], json!(false), "{v}");
+    }
+
+    #[tokio::test]
+    async fn run_marks_invalid_utf8_bytes_as_encoding_lossy() {
+        let (shell, command) = if cfg!(windows) {
+            (
+                "powershell",
+                "$stdout = [Console]::OpenStandardOutput(); $stdout.Write([byte[]](0x6f,0x6b,0xff,0x62,0x61,0x64), 0, 6)",
+            )
+        } else {
+            ("bash", "printf 'ok\\xffbad'")
+        };
+        let v = run(command, None, Some(30_000), Some(shell)).await.unwrap();
+        assert_eq!(v["encoding_lossy"], json!(true), "{v}");
+        let stdout = v["stdout"].as_str().unwrap();
+        assert!(stdout.contains('\u{FFFD}'), "{v}");
+        assert!(stdout.contains("ok") && stdout.contains("bad"), "{v}");
     }
 
     #[test]

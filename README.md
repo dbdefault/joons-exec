@@ -34,11 +34,18 @@ directory), `timeout_ms` (default 60000, max 600000; on timeout
 the child is killed and partial output returns with
 `timed_out: true` and `exit_code: null`), `shell` (one of
 `powershell`, `pwsh`, `cmd`, `bash`, `sh`). A missing shell is an
-explicit error naming it, never a silent substitute. Stdin is
-closed; stdout/stderr are capped at 200000 characters each with a
-`truncated` flag. The result carries `shell`, `cwd`, `exit_code`,
-`stdout`, `stderr`, `timed_out`, `timeout_ms`, `duration_ms` and
-`truncated`. The deadline includes output collection. On timeout, output can be partial even when `truncated` is false. The command itself is omitted from the result.
+explicit error naming it, never a silent substitute. PowerShell
+and pwsh run with UTF-8 console encoding (no BOM); cmd runs after
+`chcp 65001`. The caller's command text is still passed as one
+shell argument after that encoding setup. Stdin is closed;
+stdout/stderr are capped at 200000 characters each with a
+`truncated` flag. Output is decoded as UTF-8; `encoding_lossy` is
+true when either stream contained invalid UTF-8 and replacement
+characters were inserted. The result carries `shell`, `cwd`,
+`exit_code`, `stdout`, `stderr`, `timed_out`, `timeout_ms`,
+`duration_ms`, `truncated` and `encoding_lossy`. The deadline
+includes output collection. On timeout, output can be partial even
+when `truncated` is false. The command itself is omitted from the result.
 
 ## Run
 

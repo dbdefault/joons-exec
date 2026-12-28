@@ -55,10 +55,12 @@ the README contract command. No current installation is implied.
 Default shell is `powershell` on Windows and `bash` elsewhere in this source.
 Explicit choices and leading arguments are `powershell` or `pwsh` with
 `-NoProfile -NonInteractive -Command`, `cmd /C`, and `bash -c` or `sh -c`.
-The command is one final argument, interpreted by the selected shell; there
-is no missing-shell fallback. The available shells and quoting rules depend on
-the target. Windows lookup also tries `PATHEXT`, defaulting to
-`.COM;.EXE;.BAT;.CMD`; Linux lookup does not check execute permissions.
+PowerShell and pwsh receive a UTF-8 (no BOM) console-encoding prefix before
+the caller command; cmd is prefixed with `chcp 65001`. The caller command
+remains one final argument after that prefix. There is no missing-shell
+fallback. The available shells and quoting rules depend on the target.
+Windows lookup also tries `PATHEXT`, defaulting to `.COM;.EXE;.BAT;.CMD`;
+Linux lookup does not check execute permissions.
 
 ## MCP contract
 
@@ -86,12 +88,13 @@ These are example inputs, not executed evidence.
 
 Structured result fields: `shell` (selected name), `cwd` (supplied string or
 null, not the resolved inherited directory), `exit_code` (integer or null),
-`stdout`, `stderr`, `timed_out` (boolean), `timeout_ms`, `duration_ms`, and
-`truncated` (either stream exceeded cap). The command text is not included
+`stdout`, `stderr`, `timed_out` (boolean), `timeout_ms`, `duration_ms`,
+`truncated` (either stream exceeded cap), and `encoding_lossy` (true when
+stdout or stderr was not valid UTF-8). The command text is not included
 as a separate field, but the command or shell can itself print it. A nonzero
 child exit remains a normal structured result.
 
-Stdin is closed. Each reader keeps up to 800,001 bytes and drains excess bytes without retaining them. Output is decoded as UTF-8 with replacement and limited to 200,000 characters per stream.
+Stdin is closed. Each reader keeps up to 800,001 bytes and drains excess bytes without retaining them. Output is decoded as UTF-8 with replacement, limited to 200,000 characters per stream, and `encoding_lossy` reports whether replacement occurred.
 On timeout the immediate child is killed and waited for; the result has
 `timed_out:true` and `exit_code:null`. The code does not guarantee descendant
 termination. The deadline also covers output collection, so the returned text can be incomplete on timeout even if truncated is false. Partial

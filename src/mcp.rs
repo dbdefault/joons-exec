@@ -55,7 +55,7 @@ struct ToolDef {
 const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "exec.run",
-        description: "Run one approved command in the local shell. Each output stream is limited to 200,000 characters. Check exit_code, truncated and timed_out. The deadline includes output collection.",
+        description: "Run one approved command in the local shell. Each output stream is limited to 200,000 characters. Check exit_code, truncated, timed_out and encoding_lossy. PowerShell, pwsh and cmd emit UTF-8. encoding_lossy is true when stdout or stderr was not valid UTF-8. The deadline includes output collection.",
         props: &[
             (
                 "command",
