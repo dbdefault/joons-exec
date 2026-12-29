@@ -49,6 +49,10 @@ characters were inserted. The result carries `shell`, `cwd`,
 includes output collection. On timeout, output can be partial even
 when `truncated` is false. The command itself is omitted from the result.
 
+If a Unix signal terminates a command, MCP reports `PROCESS_SIGNALED`
+with the signal number, a null exit code and partial output. A normal
+nonzero exit still carries its original exit code.
+
 On timeout MCP returns an error result with `ok: false` and
 `error_code: TIMEOUT`. Inspect any partial output and effects before retrying.
 

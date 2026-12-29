@@ -189,8 +189,8 @@ pub async fn run(
         )
     };
     let timeout = Duration::from_millis(timeout_ms);
-    let (exit_code, timed_out) = match tokio::time::timeout(timeout, work).await {
-        Ok(Ok((status, (), ()))) => (status.code(), false),
+    let (status, timed_out) = match tokio::time::timeout(timeout, work).await {
+        Ok(Ok((status, (), ()))) => (Some(status), false),
         Ok(Err(e)) => return Err(ExecError::Io(format!("failed collecting {program}: {e}"))),
         Err(_) => {
             let _ = child.kill().await;
@@ -204,7 +204,7 @@ pub async fn run(
     let mut result = json!({
         "shell": shell_name,
         "cwd": cwd,
-        "exit_code": exit_code,
+        "exit_code": status.and_then(|s| s.code()),
         "timed_out": timed_out,
         "timeout_ms": timeout_ms,
         "duration_ms": started.elapsed().as_millis() as u64,
@@ -216,6 +216,13 @@ pub async fn run(
         result["error_code"] = json!("TIMEOUT");
         result["message"] =
             json!("The deadline expired. Check the command's effects before another run.");
+    }
+    #[cfg(unix)]
+    if let Some(signal) = status.and_then(|s| std::os::unix::process::ExitStatusExt::signal(&s)) {
+        result["ok"] = json!(false);
+        result["error_code"] = json!("PROCESS_SIGNALED");
+        result["signal"] = json!(signal);
+        result["message"] = json!(format!("The command ended on signal {signal}."));
     }
     result["stdout"] = Value::String(stdout);
     result["stderr"] = Value::String(stderr);
@@ -346,6 +353,25 @@ mod tests {
         );
         assert_eq!(v["timed_out"], json!(false));
         assert_eq!(v["encoding_lossy"], json!(false), "{v}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_reports_signal_and_preserves_output() {
+        let v = run(
+            "printf before; kill -TERM $$",
+            None,
+            Some(5_000),
+            Some("sh"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v["timed_out"], false);
+        assert_eq!(v["exit_code"], Value::Null);
+        assert_eq!(v["stdout"], "before");
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["signal"], 15);
+        assert_eq!(v["error_code"], "PROCESS_SIGNALED");
     }
 
     #[tokio::test]

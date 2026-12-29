@@ -72,6 +72,11 @@ def run_cases():
                 body = err["result"]["structuredContent"]
                 assert body["stderr"].strip() == "한글🙂" and not body["encoding_lossy"]
             else:
+                interrupted = call("exec.run", dict(shell="sh", command="printf before; kill -TERM $$"), 36)
+                data = interrupted["result"]["structuredContent"]
+                assert interrupted["result"]["isError"] and data["error_code"] == "PROCESS_SIGNALED"
+                assert data["exit_code"] is None and not data["timed_out"]
+                assert data["signal"] == 15 and data["stdout"] == "before"
                 result = call("exec.run", dict(shell="sh", command="printf ready; exec sleep 1",
                                                 timeout_ms=200), 33)["result"]
                 assert result["isError"] is True

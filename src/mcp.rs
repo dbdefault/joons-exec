@@ -224,7 +224,7 @@ impl ServerHandler for ExecServer {
             }
         }
         .map_err(map_err)?;
-        if request.name == "exec.run" && value["timed_out"] == true {
+        if request.name == "exec.run" && value["ok"] == false {
             return Ok(CallToolResult::structured_error(value).into());
         }
         Ok(CallToolResult::structured(value).into())
