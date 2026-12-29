@@ -86,7 +86,7 @@ const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "exec.env",
-        description: "Report environment variables (one by name, or all). Requires user approval.",
+        description: "Report environment names or presence. All values are redacted except validated OS, PROCESSOR_ARCHITECTURE and NUMBER_OF_PROCESSORS on explicit lookup. Requires user approval.",
         props: &[("name", "string", "Variable name; omit for all variables")],
         required: &[],
         read_only: false,
@@ -224,6 +224,9 @@ impl ServerHandler for ExecServer {
             }
         }
         .map_err(map_err)?;
+        if request.name == "exec.run" && value["timed_out"] == true {
+            return Ok(CallToolResult::structured_error(value).into());
+        }
         Ok(CallToolResult::structured(value).into())
     }
 }

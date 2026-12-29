@@ -28,7 +28,7 @@ enum Command {
     },
     /// Look a program name up on PATH.
     Which { name: String },
-    /// Report environment variables (one by name, or all).
+    /// Report environment names or presence with redacted values.
     Env { name: Option<String> },
     /// Run the MCP server over stdio.
     Serve,

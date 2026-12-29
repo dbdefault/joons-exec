@@ -51,7 +51,7 @@
     },
     {
       "category": "Exec/Env",
-      "description": "Report environment variables (one by name, or all). Requires user approval.",
+      "description": "Report environment names or presence. All values are redacted except validated OS, PROCESSOR_ARCHITECTURE and NUMBER_OF_PROCESSORS on explicit lookup. Requires user approval.",
       "id": "exec.env",
       "metadata_only": true,
       "input_schema": {

@@ -68,7 +68,7 @@ fn shell_invocation(shell: &str) -> Result<(&'static str, &'static [&'static str
     match shell {
         "powershell" => Ok(("powershell", &["-NoProfile", "-NonInteractive", "-Command"])),
         "pwsh" => Ok(("pwsh", &["-NoProfile", "-NonInteractive", "-Command"])),
-        "cmd" => Ok(("cmd", &["/C"])),
+        "cmd" => Ok(("cmd", &["/D", "/S", "/C"])),
         "bash" => Ok(("bash", &["-c"])),
         "sh" => Ok(("sh", &["-c"])),
         other => Err(ExecError::Invalid(format!(
@@ -137,9 +137,19 @@ pub async fn run(
 
     let wrapped = wrap_shell_command(shell_name, command);
     let mut cmd = Command::new(program);
-    cmd.args(lead_args)
-        .arg(&wrapped)
-        .stdin(Stdio::null())
+    cmd.args(lead_args);
+    // cmd.exe parses the rest of its command line itself. /S strips just
+    // the outer quotes, preserving nested quotes in the approved command.
+    #[cfg(windows)]
+    if shell_name == "cmd" {
+        use std::os::windows::process::CommandExt;
+        cmd.as_std_mut().raw_arg(format!("\"{wrapped}\""));
+    } else {
+        cmd.arg(&wrapped);
+    }
+    #[cfg(not(windows))]
+    cmd.arg(&wrapped);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -191,6 +201,12 @@ pub async fn run(
         "truncated": t1 || t2,
         "encoding_lossy": l1 || l2,
     });
+    if timed_out {
+        result["ok"] = Value::Bool(false);
+        result["error_code"] = json!("TIMEOUT");
+        result["message"] =
+            json!("The deadline expired. Check the command's effects before another run.");
+    }
     result["stdout"] = Value::String(stdout);
     result["stderr"] = Value::String(stderr);
     Ok(result)
@@ -243,30 +259,60 @@ pub fn which(name: &str) -> Result<Value> {
     }))
 }
 
-/// exec.env: report environment variables of this module process.
-/// With `name`, only that variable; without, all of them sorted by
-/// name. Values can contain secrets, so this is a state-changing
-/// class tool for approval purposes even though it only reads.
+const MASK: &str = "[REDACTED]";
+
+fn valid_name(key: &str) -> bool {
+    !key.trim().is_empty()
+        && key.len() <= 256
+        && !key.contains('=')
+        && !key.chars().any(char::is_control)
+}
+
+fn diagnostic(key: &str, value: &str) -> bool {
+    match key.to_ascii_uppercase().as_str() {
+        "OS" => value == "Windows_NT",
+        "PROCESSOR_ARCHITECTURE" => matches!(
+            value.to_ascii_uppercase().as_str(),
+            "AMD64" | "ARM64" | "X86" | "IA64" | "ARM"
+        ),
+        "NUMBER_OF_PROCESSORS" => {
+            (1..=5).contains(&value.len())
+                && !value.starts_with('0')
+                && value.bytes().all(|b| b.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
+/// Never serialize an environment dump. Preserve the named lookup's
+/// presence indicator and only return validated diagnostic values.
 pub fn env(name: Option<&str>) -> Result<Value> {
     match name {
         Some(key) => {
-            if key.trim().is_empty() {
-                return Err(ExecError::Invalid("name must not be empty".to_string()));
+            if !valid_name(key) {
+                return Err(ExecError::Invalid(
+                    "name must not be empty, contain controls or '=', or exceed 256 bytes".into(),
+                ));
             }
+            let raw = std::env::var_os(key);
+            let allowed = raw
+                .as_deref()
+                .and_then(|s| s.to_str())
+                .filter(|v| diagnostic(key, v));
             Ok(json!({
                 "name": key,
-                "present": std::env::var_os(key).is_some(),
-                "value": std::env::var(key).ok(),
+                "present": raw.is_some(),
+                "redacted": raw.is_some() && allowed.is_none(),
+                "value": raw.as_ref().map(|_| allowed.unwrap_or(MASK)),
             }))
         }
         None => {
-            let mut vars: Vec<(String, String)> = std::env::vars().collect();
-            vars.sort_by(|a, b| a.0.cmp(&b.0));
-            let map: serde_json::Map<String, Value> = vars
-                .into_iter()
-                .map(|(k, v)| (k, Value::String(v)))
-                .collect();
-            Ok(json!({ "variables": map }))
+            let names = std::env::vars_os()
+                .filter_map(|(k, _)| k.into_string().ok())
+                .filter(|k| valid_name(k))
+                .map(|k| (k, MASK))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            Ok(json!({ "variables": names, "redacted": true }))
         }
     }
 }
@@ -325,6 +371,8 @@ mod tests {
         };
         let v = run(command, None, Some(300), Some(shell)).await.unwrap();
         assert_eq!(v["timed_out"], json!(true), "{v}");
+        assert_eq!(v["error_code"], "TIMEOUT");
+        assert_eq!(v["ok"], false);
         #[cfg(unix)]
         {
             assert_eq!(v["stdout"], "partial");
@@ -454,9 +502,19 @@ mod tests {
 
     #[test]
     fn env_named_lookup() {
+        assert!(diagnostic("OS", "Windows_NT"));
+        assert!(!diagnostic("OS", "other"));
+        assert!(diagnostic("NUMBER_OF_PROCESSORS", "32"));
+        assert!(!diagnostic("NUMBER_OF_PROCESSORS", "0"));
+        assert!(!diagnostic("NUMBER_OF_PROCESSORS", "1e9"));
+        assert!(!diagnostic("OTHER", "AMD64"));
+        assert!(env(Some("NUL\0field")).is_err());
+        assert!(env(Some("FAKE=VALUE")).is_err());
         // PATH is set in every test environment we support.
         let v = env(Some("PATH")).unwrap();
-        assert_eq!(v["present"], json!(true), "{v}");
+        assert_eq!(v["present"], true);
+        assert_eq!(v["redacted"], true);
+        assert!(v["value"] == MASK);
         let v = env(Some("JOONS_EXEC_NO_SUCH_VAR_XYZ")).unwrap();
         assert_eq!(v["present"], json!(false), "{v}");
     }
