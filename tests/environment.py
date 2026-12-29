@@ -16,6 +16,9 @@ def run_cases():
         env = dict(PATH=os.defpath, HOME=tmp, EXAMPLE_PASSWORD=CANARY, UnknownSetting=CANARY,
                    OS="Windows_NT", PROCESSOR_ARCHITECTURE="AMD64", NUMBER_OF_PROCESSORS="16")
         if os.name == "nt":
+            # Windows native startup may refresh the processor count.
+            # Match the machine in the fixture and check exact equality.
+            env["NUMBER_OF_PROCESSORS"] = str(os.cpu_count() or 1)
             env["SystemRoot"] = os.environ["SystemRoot"]
             env["PATH"] = str(Path(env["SystemRoot"], "System32"))
             env["ComSpec"] = str(Path(env["PATH"], "cmd.exe"))
@@ -39,7 +42,7 @@ def run_cases():
             assert bulk["variables"]["EXAMPLE_PASSWORD"] == HIDDEN
             assert all(v == HIDDEN for v in bulk["variables"].values())
             for i, (name, value) in enumerate([("EXAMPLE_PASSWORD", HIDDEN), ("UnknownSetting", HIDDEN),
-                                               ("OS", "Windows_NT"), ("NUMBER_OF_PROCESSORS", "16"),
+                                               ("OS", "Windows_NT"), ("NUMBER_OF_PROCESSORS", env["NUMBER_OF_PROCESSORS"]),
                                                ("PROCESSOR_ARCHITECTURE", "AMD64"), (MISSING, None)]):
                 holder = call("exec.env", dict(name=name), 10+i)["result"]["structuredContent"]
                 assert holder["value"] == value
