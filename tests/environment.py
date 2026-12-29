@@ -23,6 +23,10 @@ def run_cases():
             env["PATH"] = str(Path(env["SystemRoot"], "System32"))
             env["ComSpec"] = str(Path(env["PATH"], "cmd.exe"))
         opts = dict(cwd=tmp, env=env, text=True, encoding="utf-8", errors="strict")
+        if os.name == "nt":
+            # An SSH service starts with its own OEM console. Inheriting the
+            # test runner's UTF-8 console would hide failures on the first call.
+            opts["creationflags"] = subprocess.CREATE_NO_WINDOW
         for command in [["env"], ["env", "EXAMPLE_PASSWORD"], ["env", "UnknownSetting"]]:
             done = subprocess.run([BIN, *command], **opts, capture_output=True, timeout=8)
             assert done.returncode == 0 and CANARY not in done.stdout + done.stderr, "unsafe CLI"
@@ -51,10 +55,11 @@ def run_cases():
             for i, name in enumerate([" ", "NUL\0name", "BAD=KEY", "bad\nfield"]):
                 assert call("exec.env", dict(name=name), 20+i)["error"]["code"] == -32602
             if os.name == "nt":
-                for i, (command, expect) in enumerate([('echo "hello world"', '"hello world"'),
+                for i, (command, expect) in enumerate([('echo 한글 한🙂', '한글 한🙂'),
+                                                        ('echo "hello world"', '"hello world"'),
                                                         ('cmd /c ver', 'Windows'),
                                                         ('echo 한글', '한글'),
-                                                        ('echo 한글 한🙂', '한글 한🙂')]):
+                                                        ('echo "a & b"', '"a & b"')]):
                     result = call("exec.run", dict(shell="cmd", command=command), 30+i)
                     data = result["result"]["structuredContent"]
                     assert data["exit_code"] == 0
@@ -63,6 +68,9 @@ def run_cases():
                     else:
                         assert expect in data["stdout"]
                     assert data["encoding_lossy"] is False
+                err = call("exec.run", dict(shell="cmd", command="echo 한글🙂 1>&2"), 35)
+                body = err["result"]["structuredContent"]
+                assert body["stderr"].strip() == "한글🙂" and not body["encoding_lossy"]
             else:
                 result = call("exec.run", dict(shell="sh", command="printf ready; exec sleep 1",
                                                 timeout_ms=200), 33)["result"]

@@ -35,8 +35,10 @@ the child is killed and partial output returns with
 `timed_out: true` and `exit_code: null`), `shell` (one of
 `powershell`, `pwsh`, `cmd`, `bash`, `sh`). A missing shell is an
 explicit error naming it, never a silent substitute. PowerShell
-and pwsh run with UTF-8 console encoding (no BOM); cmd runs after
-`chcp 65001`. The caller's command text is still passed as one
+and pwsh run with UTF-8 console encoding (no BOM). On Windows the
+worker selects UTF-8 on the attached console before starting cmd
+so the first redirected built-in also uses UTF-8. The child runs
+`chcp 65001` for descendants. The caller's command text is passed as one
 shell argument after that encoding setup. Stdin is closed;
 stdout/stderr are capped at 200000 characters each with a
 `truncated` flag. Output is decoded as UTF-8; `encoding_lossy` is

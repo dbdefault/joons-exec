@@ -143,6 +143,16 @@ pub async fn run(
     #[cfg(windows)]
     if shell_name == "cmd" {
         use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Console::SetConsoleOutputCP;
+
+        // cmd caches its output code page at startup. A later chcp helps
+        // descendants, but redirected built-ins can still use the OEM page
+        // from the SSH session. Select the same UTF-8 page before spawning.
+        // SAFETY: Only a numeric code page is passed. Without a console the
+        // call fails harmlessly and the existing child setup still applies.
+        unsafe {
+            SetConsoleOutputCP(65001);
+        }
         cmd.as_std_mut().raw_arg(format!("\"{wrapped}\""));
     } else {
         cmd.arg(&wrapped);
