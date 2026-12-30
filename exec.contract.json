@@ -13,19 +13,19 @@
         "properties": {
           "command": {
             "type": "string",
-            "description": "Command line, passed to the shell unchanged"
+            "description": "Required. Nonblank command line, passed to the shell unchanged"
           },
           "cwd": {
             "type": "string",
-            "description": "Working directory (must exist)"
+            "description": "Optional. Working directory (must exist)"
           },
           "timeout_ms": {
             "type": "integer",
-            "description": "Kill after this many milliseconds (default 60000, max 600000)"
+            "description": "Optional. Kill after this many milliseconds (default 60000, max 600000)"
           },
           "shell": {
             "type": "string",
-            "description": "powershell, pwsh, cmd, bash or sh (default: powershell on Windows, bash on Linux)"
+            "description": "Optional. powershell, pwsh, cmd, bash or sh (default: powershell on Windows, bash on Linux)"
           }
         },
         "required": [

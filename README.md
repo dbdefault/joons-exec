@@ -1,4 +1,4 @@
-# JOONS Exec 261219
+# JOONS Exec 261230
 
 ## Maintainer quick start
 
@@ -26,7 +26,7 @@ path once the gateway routes to it.
 | --- | --- | --- |
 | `exec.run` | powershell / pwsh / cmd / bash / sh | Approval required. Default shell: powershell on Windows, bash on Linux |
 | `exec.which` | PATH lookup (PATHEXT on Windows) | Read-only. Every match, in PATH order |
-| `exec.env` | module process environment | Approval required (values can contain secrets) |
+| `exec.env` | module process environment | Approval required. Values are masked by default |
 
 `exec.run` arguments: `command` (required, passed to the shell
 unchanged as one argument), `cwd` (must be an existing
@@ -34,11 +34,33 @@ directory), `timeout_ms` (default 60000, max 600000; on timeout
 the child is killed and partial output returns with
 `timed_out: true` and `exit_code: null`), `shell` (one of
 `powershell`, `pwsh`, `cmd`, `bash`, `sh`). A missing shell is an
-explicit error naming it, never a silent substitute. Stdin is
-closed; stdout/stderr are capped at 200000 characters each with a
-`truncated` flag. The result carries `shell`, `cwd`, `exit_code`,
-`stdout`, `stderr`, `timed_out`, `timeout_ms`, `duration_ms` and
-`truncated`. The deadline includes output collection. On timeout, output can be partial even when `truncated` is false. The command itself is omitted from the result.
+explicit error naming it, never a silent substitute. PowerShell
+and pwsh run with UTF-8 console encoding (no BOM). On Windows the
+worker selects UTF-8 on the attached console before starting cmd
+so the first redirected built-in also uses UTF-8. The child runs
+`chcp 65001` for descendants. The caller's command text is passed as one
+shell argument after that encoding setup. Stdin is closed;
+stdout/stderr are capped at 200000 characters each with a
+`truncated` flag. Output is decoded as UTF-8; `encoding_lossy` is
+true when either stream contained invalid UTF-8 and replacement
+characters were inserted. The result carries `shell`, `cwd`,
+`exit_code`, `stdout`, `stderr`, `timed_out`, `timeout_ms`,
+`duration_ms`, `truncated` and `encoding_lossy`. The deadline
+includes output collection. On timeout, output can be partial even
+when `truncated` is false. The command itself is omitted from the result.
+
+If a Unix signal terminates a command, MCP reports `PROCESS_SIGNALED`
+with the signal number, a null exit code and partial output. A normal
+nonzero exit still carries its original exit code.
+
+On timeout MCP returns an error result with `ok: false` and
+`error_code: TIMEOUT`. Inspect any partial output and effects before retrying.
+
+`exec.env` with no arguments lists variable names with masked values.
+A named lookup returns `present`, `value` and `redacted`. Absent values
+are null. Only explicitly requested, validated `OS`, `PROCESSOR_ARCHITECTURE`
+and `NUMBER_OF_PROCESSORS` diagnostics are available in clear text.
+The same rules apply to the CLI. Restrict shell access separately.
 
 ## Run
 
@@ -47,7 +69,7 @@ joons-exec serve                       # MCP over stdio
 joons-exec run "echo hello"
 joons-exec run "git status" --cwd C:\AI_work --timeout-ms 30000 --shell powershell
 joons-exec which git
-joons-exec env PATH
+joons-exec env EXAMPLE_NOT_DEFINED_12
 ```
 
 ## Develop

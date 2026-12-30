@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "joons-exec"
-version = "0.1.0+261219"
+version = "0.1.0+261230"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -415,6 +415,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

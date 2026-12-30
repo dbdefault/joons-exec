@@ -1,7 +1,7 @@
 # JOONS Exec: maintenance manual
 
 This manual describes the repository source identified by [module.json](module.json)
-as revision 261219. It is portable with the GitHub repository but is not
+as revision 261230. It is portable with the GitHub repository but is not
 evidence of a deployed version or installed prerequisites. Check the selected
 commit, live schema, target machine and authorization before acting. The
 module executes locally; any `target_pc` routing is an external gateway
@@ -54,11 +54,13 @@ the README contract command. No current installation is implied.
 
 Default shell is `powershell` on Windows and `bash` elsewhere in this source.
 Explicit choices and leading arguments are `powershell` or `pwsh` with
-`-NoProfile -NonInteractive -Command`, `cmd /C`, and `bash -c` or `sh -c`.
-The command is one final argument, interpreted by the selected shell; there
-is no missing-shell fallback. The available shells and quoting rules depend on
-the target. Windows lookup also tries `PATHEXT`, defaulting to
-`.COM;.EXE;.BAT;.CMD`; Linux lookup does not check execute permissions.
+`-NoProfile -NonInteractive -Command`, `cmd /D /S /C`, and `bash -c` or `sh -c`.
+PowerShell and pwsh receive a UTF-8 (no BOM) console-encoding prefix before
+the caller command; cmd is prefixed with `chcp 65001`. The caller command
+remains one final argument after that prefix. There is no missing-shell
+fallback. The available shells and quoting rules depend on the target.
+Windows lookup also tries `PATHEXT`, defaulting to `.COM;.EXE;.BAT;.CMD`;
+Linux lookup does not check execute permissions.
 
 ## MCP contract
 
@@ -86,14 +88,15 @@ These are example inputs, not executed evidence.
 
 Structured result fields: `shell` (selected name), `cwd` (supplied string or
 null, not the resolved inherited directory), `exit_code` (integer or null),
-`stdout`, `stderr`, `timed_out` (boolean), `timeout_ms`, `duration_ms`, and
-`truncated` (either stream exceeded cap). The command text is not included
+`stdout`, `stderr`, `timed_out` (boolean), `timeout_ms`, `duration_ms`,
+`truncated` (either stream exceeded cap), and `encoding_lossy` (true when
+stdout or stderr was not valid UTF-8). The command text is not included
 as a separate field, but the command or shell can itself print it. A nonzero
 child exit remains a normal structured result.
 
-Stdin is closed. Each reader keeps up to 800,001 bytes and drains excess bytes without retaining them. Output is decoded as UTF-8 with replacement and limited to 200,000 characters per stream.
+Stdin is closed. Each reader keeps up to 800,001 bytes and drains excess bytes without retaining them. Output is decoded as UTF-8 with replacement, limited to 200,000 characters per stream, and `encoding_lossy` reports whether replacement occurred.
 On timeout the immediate child is killed and waited for; the result has
-`timed_out:true` and `exit_code:null`. The code does not guarantee descendant
+`timed_out:true`, `exit_code:null`, `ok:false` and `error_code:TIMEOUT`. MCP sets `isError:true` and retains the structured output. The code does not guarantee descendant
 termination. The deadline also covers output collection, so the returned text can be incomplete on timeout even if truncated is false. Partial
 effects may persist. Do not assume a timed-out action did not happen or retry
 without checking.
@@ -110,12 +113,16 @@ when no extension is supplied. A found file is not proof the program can run.
 
 ### `exec.env`
 
-`name` is an optional string. Omit it to return `{"variables":{...}}`
-for all environment variables sorted by name; this can disclose credentials.
-With a name, result contains `name`, `present` and `value` (string or null).
-`present:true` with null can indicate a non-Unicode value. An empty name is
-invalid. The process environment is the server's, not necessarily the user's
-interactive environment. Approval is required even though this operation reads.
+Omit `name` for a sorted map of valid Unicode variable names. Bulk values
+are always `[REDACTED]`. A named lookup reports `name`, `present`, `value`
+and `redacted`. A missing name returns null with both flags false. A present
+value is masked, including non-Unicode data, unless it is a validated
+`OS`, `PROCESSOR_ARCHITECTURE` or `NUMBER_OF_PROCESSORS` diagnostic.
+Names must contain non-whitespace, fit in 256 UTF-8 bytes and contain
+neither control characters nor `=`. The CLI follows this policy too.
+Restrict shell access separately. Approval is required for MCP lookups.
+Run `python3 tests/environment.py` after the release build to exercise
+the CLI and MCP in an isolated process with synthetic variables.
 For an approved synthetic named example use
 `{"name":"JOONS_EXEC_NO_SUCH_VAR_XYZ"}` and expect absent only if the variable
 is actually unset. Never dump, log, transmit, or commit environment values.
@@ -138,8 +145,10 @@ stderr tracing, whose default level is warn.
    Invalid inputs map to MCP invalid-params; missing shell and I/O errors map
    to internal errors. `unknown tool` is invalid-params.
 2. `missing string argument 'command'` or `'name'`: supply the live required
-   string. A blank command/name is rejected. The probe succeeds without the
-   live argument and therefore does not prove live validation.
+   string. Wrong-type string arguments return `INVALID_ARGUMENTS` with
+   `field` and `received`; missing arguments carry `field` and `missing:true`.
+   A blank command/name is rejected. The probe succeeds without the live
+   argument and therefore does not prove live validation.
 3. `timeout_ms must be a non-negative integer`: pass an integer; zero and
    values above 600000 are then rejected by the run implementation. Select
    a timeout for the approved work, not a blind retry policy.

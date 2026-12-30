@@ -39,19 +39,33 @@ def test_server():
             assert catalog["exec.which"]["inputSchema"]["required"] == ["name"]
             for tool, args in (("exec.env", {"name": None}), ("exec.env", {"name": False}),
                                ("exec.env", {"nam": "typo"}), ("exec.which", {}),
+                               ("exec.which", {"name": "   "}),
                                ("exec.run", {"command": "", "cwd": 23}),
                                ("exec.run", {"command": "", "shell": None})):
                 result = rpc(proc, "tools/call", {"name": tool, "arguments": args}, 3)
                 assert result["error"]["code"] == -32602
+            blank = rpc(proc, "tools/call", {"name": "exec.which",
+                        "arguments": {"name": "   "}}, 3)
+            assert blank["error"]["code"] == -32602
+            assert blank["error"]["data"]["error_code"] == "INVALID_ARGUMENTS"
+            assert blank["error"]["data"]["field"] == "name"
             result = rpc(proc, "tools/call", {"name": "exec.which",
                          "arguments": {"name": "fixture"}}, 4)
             assert result["result"]["structuredContent"]["probe"] is True
+            schema = catalog["exec.run"]["inputSchema"]
+            assert schema["required"] == ["command"]
+            assert schema["properties"]["command"]["description"].startswith("Required.")
+            for optional in ("cwd", "timeout_ms", "shell"):
+                assert schema["properties"][optional]["description"].startswith("Optional.")
             desc = catalog["exec.run"]["description"]
             assert "200,000" in desc and "timed_out" in desc and "truncated" in desc
+            assert "encoding_lossy" in desc
+            assert "Required argument: command." in desc
+            assert "Optional arguments: cwd, timeout_ms and shell." in desc
             proc.stdin.close()
             assert proc.wait(timeout=10) == 0
         assert not list(Path(tmp).iterdir())
-    print("Exec: 3 tools, 6 invalid inputs, isolated lookup and output limits")
+    print("Exec: 3 tools, 7 invalid inputs, isolated lookup and output limits")
 
 
 if __name__ == "__main__":

@@ -55,23 +55,23 @@ struct ToolDef {
 const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "exec.run",
-        description: "Run one approved command in the local shell. Each output stream is limited to 200,000 characters. Check exit_code, truncated and timed_out. The deadline includes output collection.",
+        description: "Run one approved command in the local shell. Required argument: command. Optional arguments: cwd, timeout_ms and shell. Each output stream is limited to 200,000 characters. Check exit_code, truncated, timed_out and encoding_lossy. PowerShell, pwsh and cmd emit UTF-8. encoding_lossy is true when stdout or stderr was not valid UTF-8. The deadline includes output collection.",
         props: &[
             (
                 "command",
                 "string",
-                "Command line, passed to the shell unchanged",
+                "Required. Nonblank command line, passed to the shell unchanged",
             ),
-            ("cwd", "string", "Working directory (must exist)"),
+            ("cwd", "string", "Optional. Working directory (must exist)"),
             (
                 "timeout_ms",
                 "integer",
-                "Kill after this many milliseconds (default 60000, max 600000)",
+                "Optional. Kill after this many milliseconds (default 60000, max 600000)",
             ),
             (
                 "shell",
                 "string",
-                "powershell, pwsh, cmd, bash or sh (default: powershell on Windows, bash on Linux)",
+                "Optional. powershell, pwsh, cmd, bash or sh (default: powershell on Windows, bash on Linux)",
             ),
         ],
         required: &["command"],
@@ -86,7 +86,7 @@ const TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "exec.env",
-        description: "Report environment variables (one by name, or all). Requires user approval.",
+        description: "Report environment names or presence. All values are redacted except validated OS, PROCESSOR_ARCHITECTURE and NUMBER_OF_PROCESSORS on explicit lookup. Requires user approval.",
         props: &[("name", "string", "Variable name; omit for all variables")],
         required: &[],
         read_only: false,
@@ -110,14 +110,39 @@ impl ExecServer {
     }
 }
 
+fn invalid_argument(message: String, data: Value) -> ErrorData {
+    let mut error = ErrorData::invalid_params(message, None);
+    error.data = Some(data);
+    error
+}
+
 fn arg<'a>(args: &'a Map<String, Value>, name: &str) -> Result<&'a str, ErrorData> {
-    args.get(name)
-        .and_then(Value::as_str)
-        .ok_or_else(|| ErrorData::invalid_params(format!("missing string argument '{name}'"), None))
+    match args.get(name) {
+        Some(Value::String(value)) => Ok(value),
+        Some(value) => Err(invalid_argument(
+            format!("expected a string for '{name}'"),
+            json!({"error_code": "INVALID_ARGUMENTS", "field": name, "received": value}),
+        )),
+        None => Err(invalid_argument(
+            format!("missing string argument '{name}'"),
+            json!({"error_code": "INVALID_ARGUMENTS", "field": name, "missing": true}),
+        )),
+    }
 }
 
 fn opt_arg<'a>(args: &'a Map<String, Value>, name: &str) -> Result<Option<&'a str>, ErrorData> {
     args.get(name).map(|_| arg(args, name)).transpose()
+}
+
+fn nonblank_arg<'a>(args: &'a Map<String, Value>, name: &str) -> Result<&'a str, ErrorData> {
+    let value = arg(args, name)?;
+    if value.trim().is_empty() {
+        return Err(invalid_argument(
+            format!("{name} must not be empty"),
+            json!({"error_code": "INVALID_ARGUMENTS", "field": name, "received": value}),
+        ));
+    }
+    Ok(value)
 }
 
 fn validate_keys(tool: &str, args: &Map<String, Value>) -> Result<(), ErrorData> {
@@ -154,6 +179,60 @@ fn invalid_filters_never_become_omissions() {
     assert_eq!(tool.input_schema["required"], json!(["name"]));
 }
 
+#[test]
+fn missing_required_argument_reports_invalid_arguments() {
+    let args = Map::new();
+    let error = arg(&args, "name").unwrap_err();
+    let data = error.data.as_ref().expect("missing argument error data");
+    assert_eq!(data["error_code"], "INVALID_ARGUMENTS", "{data}");
+    assert_eq!(data["field"], "name", "{data}");
+    assert_eq!(data["missing"], true, "{data}");
+}
+
+#[test]
+fn whitespace_only_which_name_reports_invalid_arguments() {
+    for blank in ["", " ", "   ", "\t\n"] {
+        let mut args = Map::new();
+        args.insert("name".into(), json!(blank));
+        let error = nonblank_arg(&args, "name").unwrap_err();
+        let data = error.data.as_ref().expect("blank argument error data");
+        assert_eq!(data["error_code"], "INVALID_ARGUMENTS", "{data}");
+        assert_eq!(data["field"], "name", "{data}");
+        assert_eq!(data["received"], json!(blank), "{data}");
+        assert!(error.message.contains("name must not be empty"), "{error}");
+    }
+}
+
+#[test]
+fn exec_run_description_and_schema_mark_required_and_optional_arguments() {
+    let tool = ExecServer
+        .tools()
+        .into_iter()
+        .find(|t| t.name == "exec.run")
+        .unwrap();
+    let description = tool.description.as_deref().unwrap_or_default();
+    assert!(
+        description.contains("Required argument: command."),
+        "{description}"
+    );
+    assert!(
+        description.contains("Optional arguments: cwd, timeout_ms and shell."),
+        "{description}"
+    );
+    assert_eq!(tool.input_schema["required"], json!(["command"]));
+    for (name, prefix) in [
+        ("command", "Required."),
+        ("cwd", "Optional."),
+        ("timeout_ms", "Optional."),
+        ("shell", "Optional."),
+    ] {
+        let text = tool.input_schema["properties"][name]["description"]
+            .as_str()
+            .unwrap();
+        assert!(text.starts_with(prefix), "{name}: {text}");
+    }
+}
+
 fn map_err(e: ExecError) -> ErrorData {
     match e {
         ExecError::Invalid(m) => ErrorData::invalid_params(m, None),
@@ -186,7 +265,7 @@ impl ServerHandler for ExecServer {
         let args = request.arguments.unwrap_or_default();
         validate_keys(request.name.as_ref(), &args)?;
         if request.name == "exec.which" {
-            arg(&args, "name")?;
+            nonblank_arg(&args, "name")?;
         }
         if TOOLS
             .iter()
@@ -224,6 +303,9 @@ impl ServerHandler for ExecServer {
             }
         }
         .map_err(map_err)?;
+        if request.name == "exec.run" && value["ok"] == false {
+            return Ok(CallToolResult::structured_error(value).into());
+        }
         Ok(CallToolResult::structured(value).into())
     }
 }

@@ -7,6 +7,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 pub const MAX_OUTPUT_CHARS: usize = 200_000;
+const DRAIN_CAP_BYTES: usize = MAX_OUTPUT_CHARS * 4 + 1;
 pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 pub const MAX_TIMEOUT_MS: u64 = 600_000;
 
@@ -28,11 +29,35 @@ async fn drain(
 ) -> std::io::Result<()> {
     // Four bytes per Unicode scalar plus one byte to detect overflow.
     (&mut *stream)
-        .take((MAX_OUTPUT_CHARS * 4 + 1) as u64)
+        .take(DRAIN_CAP_BYTES as u64)
         .read_to_end(bytes)
         .await?;
     tokio::io::copy(stream, &mut tokio::io::sink()).await?;
     Ok(())
+}
+
+fn decode_output(bytes: Vec<u8>) -> (String, bool, bool) {
+    match String::from_utf8(bytes) {
+        Ok(text) => {
+            let (text, truncated) = truncate(text);
+            (text, truncated, false)
+        }
+        Err(err) => {
+            let utf8 = err.utf8_error();
+            let at_drain_cap = err.as_bytes().len() == DRAIN_CAP_BYTES;
+            if utf8.error_len().is_none() && at_drain_cap {
+                let bytes = err.into_bytes();
+                let prefix = bytes[..utf8.valid_up_to()].to_vec();
+                let text = String::from_utf8(prefix).expect("valid UTF-8 prefix");
+                let (text, _) = truncate(text);
+                (text, true, false)
+            } else {
+                let (text, truncated) =
+                    truncate(String::from_utf8_lossy(err.as_bytes()).into_owned());
+                (text, truncated, true)
+            }
+        }
+    }
 }
 
 fn truncate(mut s: String) -> (String, bool) {
@@ -52,17 +77,43 @@ pub fn default_shell() -> &'static str {
 }
 
 /// Map a shell name to (program, leading args). The command itself
-/// is passed as one final argument, unchanged.
+/// is passed as one final argument. PowerShell, pwsh and cmd receive
+/// a UTF-8 encoding prefix so redirected stdout/stderr are not left
+/// on the Windows OEM/ANSI code page.
 fn shell_invocation(shell: &str) -> Result<(&'static str, &'static [&'static str])> {
     match shell {
         "powershell" => Ok(("powershell", &["-NoProfile", "-NonInteractive", "-Command"])),
         "pwsh" => Ok(("pwsh", &["-NoProfile", "-NonInteractive", "-Command"])),
-        "cmd" => Ok(("cmd", &["/C"])),
+        "cmd" => Ok(("cmd", &["/D", "/S", "/C"])),
         "bash" => Ok(("bash", &["-c"])),
         "sh" => Ok(("sh", &["-c"])),
         other => Err(ExecError::Invalid(format!(
             "shell must be powershell, pwsh, cmd, bash or sh, got '{other}'"
         ))),
+    }
+}
+
+/// UTF-8 without BOM. Windows PowerShell 5.1 otherwise writes
+/// redirected streams in the OEM/ANSI code page (CP949 on Korean
+/// Windows), which UTF-8 decoding then garbles.
+const POWERSHELL_UTF8_PREFIX: &str = "$OutputEncoding = [Console]::InputEncoding = [Console]::OutputEncoding = (New-Object System.Text.UTF8Encoding $false);\n";
+
+/// Prefix native Windows shells so console and pipeline output use
+/// UTF-8. The caller's command text is appended unchanged.
+fn wrap_shell_command(shell: &str, command: &str) -> String {
+    match shell {
+        "powershell" | "pwsh" => {
+            let mut wrapped = String::with_capacity(POWERSHELL_UTF8_PREFIX.len() + command.len());
+            wrapped.push_str(POWERSHELL_UTF8_PREFIX);
+            wrapped.push_str(command);
+            wrapped
+        }
+        "cmd" => {
+            let mut wrapped = String::from("chcp 65001>nul & ");
+            wrapped.push_str(command);
+            wrapped
+        }
+        _ => command.to_string(),
     }
 }
 
@@ -100,10 +151,31 @@ pub async fn run(
         }
     }
 
+    let wrapped = wrap_shell_command(shell_name, command);
     let mut cmd = Command::new(program);
-    cmd.args(lead_args)
-        .arg(command)
-        .stdin(Stdio::null())
+    cmd.args(lead_args);
+    // cmd.exe parses the rest of its command line itself. /S strips just
+    // the outer quotes, preserving nested quotes in the approved command.
+    #[cfg(windows)]
+    if shell_name == "cmd" {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Console::SetConsoleOutputCP;
+
+        // cmd caches its output code page at startup. A later chcp helps
+        // descendants, but redirected built-ins can still use the OEM page
+        // from the SSH session. Select the same UTF-8 page before spawning.
+        // SAFETY: Only a numeric code page is passed. Without a console the
+        // call fails harmlessly and the existing child setup still applies.
+        unsafe {
+            SetConsoleOutputCP(65001);
+        }
+        cmd.as_std_mut().raw_arg(format!("\"{wrapped}\""));
+    } else {
+        cmd.arg(&wrapped);
+    }
+    #[cfg(not(windows))]
+    cmd.arg(&wrapped);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -133,8 +205,8 @@ pub async fn run(
         )
     };
     let timeout = Duration::from_millis(timeout_ms);
-    let (exit_code, timed_out) = match tokio::time::timeout(timeout, work).await {
-        Ok(Ok((status, (), ()))) => (status.code(), false),
+    let (status, timed_out) = match tokio::time::timeout(timeout, work).await {
+        Ok(Ok((status, (), ()))) => (Some(status), false),
         Ok(Err(e)) => return Err(ExecError::Io(format!("failed collecting {program}: {e}"))),
         Err(_) => {
             let _ = child.kill().await;
@@ -142,20 +214,49 @@ pub async fn run(
             (None, true)
         }
     };
-    let (stdout, t1) = truncate(String::from_utf8_lossy(&stdout_bytes).into_owned());
-    let (stderr, t2) = truncate(String::from_utf8_lossy(&stderr_bytes).into_owned());
+    let (stdout, t1, l1) = decode_output(stdout_bytes);
+    let (stderr, t2, l2) = decode_output(stderr_bytes);
 
-    Ok(json!({
+    let mut result = json!({
         "shell": shell_name,
         "cwd": cwd,
-        "exit_code": exit_code,
-        "stdout": stdout,
-        "stderr": stderr,
+        "exit_code": status.and_then(|s| s.code()),
         "timed_out": timed_out,
         "timeout_ms": timeout_ms,
         "duration_ms": started.elapsed().as_millis() as u64,
         "truncated": t1 || t2,
-    }))
+        "encoding_lossy": l1 || l2,
+    });
+    if timed_out {
+        result["ok"] = Value::Bool(false);
+        result["error_code"] = json!("TIMEOUT");
+        result["message"] =
+            json!("The deadline expired. Check the command's effects before another run.");
+    }
+    #[cfg(unix)]
+    if let Some(signal) = status.and_then(|s| std::os::unix::process::ExitStatusExt::signal(&s)) {
+        result["ok"] = json!(false);
+        result["error_code"] = json!("PROCESS_SIGNALED");
+        result["signal"] = json!(signal);
+        result["message"] = json!(format!("The command ended on signal {signal}."));
+    }
+    result["stdout"] = Value::String(stdout);
+    result["stderr"] = Value::String(stderr);
+    Ok(result)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
 }
 
 fn executable_candidates(name: &str) -> Vec<PathBuf> {
@@ -168,17 +269,22 @@ fn executable_candidates(name: &str) -> Vec<PathBuf> {
             .map(|dir| dir.join(name))
             .collect()
     };
+    let pathext = if cfg!(windows) {
+        Some(std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string()))
+    } else {
+        None
+    };
     for base in bases {
-        if base.is_file() {
+        if is_executable_file(&base) {
             out.push(base.clone());
         }
         // Windows: also try PATHEXT extensions when the name has none.
-        if cfg!(windows) && base.extension().is_none() {
-            let pathext =
-                std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+        if let Some(pathext) = &pathext
+            && base.extension().is_none()
+        {
             for ext in pathext.split(';').filter(|e| !e.is_empty()) {
                 let candidate = base.with_extension(ext.trim_start_matches('.'));
-                if candidate.is_file() {
+                if is_executable_file(&candidate) {
                     out.push(candidate);
                 }
             }
@@ -205,30 +311,60 @@ pub fn which(name: &str) -> Result<Value> {
     }))
 }
 
-/// exec.env: report environment variables of this module process.
-/// With `name`, only that variable; without, all of them sorted by
-/// name. Values can contain secrets, so this is a state-changing
-/// class tool for approval purposes even though it only reads.
+const MASK: &str = "[REDACTED]";
+
+fn valid_name(key: &str) -> bool {
+    !key.trim().is_empty()
+        && key.len() <= 256
+        && !key.contains('=')
+        && !key.chars().any(char::is_control)
+}
+
+fn diagnostic(key: &str, value: &str) -> bool {
+    match key.to_ascii_uppercase().as_str() {
+        "OS" => value == "Windows_NT",
+        "PROCESSOR_ARCHITECTURE" => matches!(
+            value.to_ascii_uppercase().as_str(),
+            "AMD64" | "ARM64" | "X86" | "IA64" | "ARM"
+        ),
+        "NUMBER_OF_PROCESSORS" => {
+            (1..=5).contains(&value.len())
+                && !value.starts_with('0')
+                && value.bytes().all(|b| b.is_ascii_digit())
+        }
+        _ => false,
+    }
+}
+
+/// Never serialize an environment dump. Preserve the named lookup's
+/// presence indicator and only return validated diagnostic values.
 pub fn env(name: Option<&str>) -> Result<Value> {
     match name {
         Some(key) => {
-            if key.trim().is_empty() {
-                return Err(ExecError::Invalid("name must not be empty".to_string()));
+            if !valid_name(key) {
+                return Err(ExecError::Invalid(
+                    "name must not be empty, contain controls or '=', or exceed 256 bytes".into(),
+                ));
             }
+            let raw = std::env::var_os(key);
+            let allowed = raw
+                .as_deref()
+                .and_then(|s| s.to_str())
+                .filter(|v| diagnostic(key, v));
             Ok(json!({
                 "name": key,
-                "present": std::env::var_os(key).is_some(),
-                "value": std::env::var(key).ok(),
+                "present": raw.is_some(),
+                "redacted": raw.is_some() && allowed.is_none(),
+                "value": raw.as_ref().map(|_| allowed.unwrap_or(MASK)),
             }))
         }
         None => {
-            let mut vars: Vec<(String, String)> = std::env::vars().collect();
-            vars.sort_by(|a, b| a.0.cmp(&b.0));
-            let map: serde_json::Map<String, Value> = vars
-                .into_iter()
-                .map(|(k, v)| (k, Value::String(v)))
-                .collect();
-            Ok(json!({ "variables": map }))
+            let names = std::env::vars_os()
+                .filter_map(|(k, _)| k.into_string().ok())
+                .filter(|k| valid_name(k))
+                .map(|k| (k, MASK))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            Ok(json!({ "variables": names, "redacted": true }))
         }
     }
 }
@@ -251,6 +387,26 @@ mod tests {
             "{v}"
         );
         assert_eq!(v["timed_out"], json!(false));
+        assert_eq!(v["encoding_lossy"], json!(false), "{v}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_reports_signal_and_preserves_output() {
+        let v = run(
+            "printf before; kill -TERM $$",
+            None,
+            Some(5_000),
+            Some("sh"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v["timed_out"], false);
+        assert_eq!(v["exit_code"], Value::Null);
+        assert_eq!(v["stdout"], "before");
+        assert_eq!(v["ok"], false);
+        assert_eq!(v["signal"], 15);
+        assert_eq!(v["error_code"], "PROCESS_SIGNALED");
     }
 
     #[tokio::test]
@@ -286,6 +442,8 @@ mod tests {
         };
         let v = run(command, None, Some(300), Some(shell)).await.unwrap();
         assert_eq!(v["timed_out"], json!(true), "{v}");
+        assert_eq!(v["error_code"], "TIMEOUT");
+        assert_eq!(v["ok"], false);
         #[cfg(unix)]
         {
             assert_eq!(v["stdout"], "partial");
@@ -317,20 +475,219 @@ mod tests {
     }
 
     #[test]
+    fn output_decoding_keeps_text_boundaries_and_reuses_valid_input() {
+        for bytes in [
+            b"".to_vec(),
+            b"ascii".to_vec(),
+            "한글😄".as_bytes().to_vec(),
+        ] {
+            let expected = String::from_utf8(bytes.clone()).unwrap();
+            assert_eq!(decode_output(bytes), (expected, false, false));
+        }
+        let invalid = b"bad\xff\xe2\x82".to_vec();
+        let expected = String::from_utf8_lossy(&invalid).into_owned();
+        assert_eq!(decode_output(invalid), (expected, false, true));
+        let text = "한".repeat(MAX_OUTPUT_CHARS);
+        assert_eq!(
+            decode_output(text.as_bytes().to_vec()),
+            (text.clone(), false, false)
+        );
+        let mut over = text.as_bytes().to_vec();
+        over.push(0xff);
+        assert_eq!(decode_output(over), (text, true, true));
+        let bytes = b"text".to_vec();
+        let input = bytes.as_ptr();
+        let (out, _, lossy) = decode_output(bytes);
+        assert!(!lossy);
+        assert_eq!(out.as_ptr(), input);
+    }
+
+    #[test]
+    fn windows_shells_prefix_utf8_encoding_and_keep_the_caller_command() {
+        let command = "Write-Output '한국어시험0528'";
+        for shell in ["powershell", "pwsh"] {
+            let wrapped = wrap_shell_command(shell, command);
+            assert!(
+                wrapped.starts_with(POWERSHELL_UTF8_PREFIX),
+                "{shell}: {wrapped}"
+            );
+            assert!(wrapped.contains("[Console]::OutputEncoding"), "{wrapped}");
+            assert!(wrapped.contains("[Console]::InputEncoding"), "{wrapped}");
+            assert!(wrapped.contains("$OutputEncoding"), "{wrapped}");
+            assert!(wrapped.contains("UTF8Encoding $false"), "{wrapped}");
+            assert!(wrapped.contains("\n"), "{wrapped}");
+            assert!(wrapped.ends_with(command), "{wrapped}");
+            let (setup, user) = wrapped.split_once('\n').unwrap();
+            assert!(setup.ends_with(';'), "{setup}");
+            assert_eq!(user, command);
+        }
+        let cmd = wrap_shell_command("cmd", "echo 한국어시험0528");
+        assert!(cmd.starts_with("chcp 65001>nul & "), "{cmd}");
+        assert!(cmd.ends_with("echo 한국어시험0528"), "{cmd}");
+        assert_eq!(
+            wrap_shell_command("bash", "printf '%s' '한국어시험0528'"),
+            "printf '%s' '한국어시험0528'"
+        );
+        assert_eq!(wrap_shell_command("sh", "echo ok"), "echo ok");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn missing_powershell_command_error_omits_encoding_setup() {
+        let v = run(
+            "joons-exec-missing-command-xyz",
+            None,
+            Some(30_000),
+            Some("powershell"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v["exit_code"], json!(1), "{v}");
+        let stderr = v["stderr"].as_str().unwrap();
+        assert!(stderr.contains("joons-exec-missing-command-xyz"), "{v}");
+        assert!(!stderr.contains("UTF8Encoding"), "{v}");
+        assert!(!stderr.contains("OutputEncoding"), "{v}");
+        assert!(
+            stderr.contains("char:1") || stderr.contains("문자:1"),
+            "{v}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_preserves_korean_utf8_and_reports_clean_encoding() {
+        let (shell, command) = if cfg!(windows) {
+            ("powershell", "Write-Output '한국어시험0528'")
+        } else {
+            ("bash", "printf '%s\\n' '한국어시험0528'")
+        };
+        let v = run(command, None, Some(30_000), Some(shell)).await.unwrap();
+        assert_eq!(v["exit_code"], json!(0), "{v}");
+        assert!(
+            v["stdout"].as_str().unwrap().contains("한국어시험0528"),
+            "{v}"
+        );
+        assert_eq!(v["encoding_lossy"], json!(false), "{v}");
+        assert_eq!(v["truncated"], json!(false), "{v}");
+    }
+
+    #[tokio::test]
+    async fn run_marks_invalid_utf8_bytes_as_encoding_lossy() {
+        let (shell, command) = if cfg!(windows) {
+            (
+                "powershell",
+                "$stdout = [Console]::OpenStandardOutput(); $stdout.Write([byte[]](0x6f,0x6b,0xff,0x62,0x61,0x64), 0, 6)",
+            )
+        } else {
+            ("bash", "printf 'ok\\xffbad'")
+        };
+        let v = run(command, None, Some(30_000), Some(shell)).await.unwrap();
+        assert_eq!(v["encoding_lossy"], json!(true), "{v}");
+        let stdout = v["stdout"].as_str().unwrap();
+        assert!(stdout.contains('\u{FFFD}'), "{v}");
+        assert!(stdout.contains("ok") && stdout.contains("bad"), "{v}");
+    }
+
+    #[test]
+    fn decode_output_handles_exact_limit_invalid_bytes_and_eof_tails() {
+        let exact = "🌐".repeat(MAX_OUTPUT_CHARS);
+        assert_eq!(
+            decode_output(exact.as_bytes().to_vec()),
+            (exact.clone(), false, false)
+        );
+
+        let mut emojis = "🌐".repeat(MAX_OUTPUT_CHARS + 10).into_bytes();
+        emojis.truncate(DRAIN_CAP_BYTES);
+        assert_eq!(decode_output(emojis), (exact, true, false));
+
+        let invalid = b"ok\xffbad".to_vec();
+        assert_eq!(
+            decode_output(invalid.clone()),
+            (String::from_utf8_lossy(&invalid).into_owned(), false, true)
+        );
+
+        let eof_tail = b"ok\xe2\x82".to_vec();
+        assert_eq!(
+            decode_output(eof_tail.clone()),
+            (String::from_utf8_lossy(&eof_tail).into_owned(), false, true)
+        );
+    }
+
+    #[test]
+    fn which_requires_executable_regular_files_on_unix() {
+        let dir = std::env::temp_dir().join(format!("joons-exec-which-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("not-executable");
+        std::fs::write(&plain, "plain").unwrap();
+        let missing = dir.join("missing");
+        let _ = std::fs::remove_file(&missing);
+
+        let absent = which(missing.to_str().unwrap()).unwrap();
+        assert_eq!(absent["found"], json!(false), "{absent}");
+        assert!(absent["path"].is_null(), "{absent}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let v = which(plain.to_str().unwrap()).unwrap();
+            assert_eq!(v["found"], json!(false), "{v}");
+            assert_eq!(v["matches"], json!([]), "{v}");
+            assert!(v["path"].is_null(), "{v}");
+
+            let executable = dir.join("executable");
+            std::fs::write(&executable, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = executable.to_string_lossy().into_owned();
+            let v = which(&path).unwrap();
+            assert_eq!(v["found"], json!(true), "{v}");
+            assert_eq!(v["path"], json!(path), "{v}");
+            assert_eq!(v["matches"], json!([path]), "{v}");
+        }
+
+        #[cfg(windows)]
+        {
+            let v = which(plain.to_str().unwrap()).unwrap();
+            assert_eq!(v["found"], json!(true), "{v}");
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn which_finds_shell_and_misses_unknown() {
         let shell = default_shell();
         let v = which(shell).unwrap();
         assert_eq!(v["found"], json!(true), "{v}");
         let v = which("joons-exec-no-such-program-xyz").unwrap();
         assert_eq!(v["found"], json!(false), "{v}");
-        assert!(which("").is_err());
+    }
+
+    #[test]
+    fn which_rejects_blank_names() {
+        for name in ["", " ", "   ", "\t\n"] {
+            let error = which(name).unwrap_err();
+            assert!(
+                matches!(&error, ExecError::Invalid(message) if message == "name must not be empty"),
+                "{name}: {error}"
+            );
+        }
     }
 
     #[test]
     fn env_named_lookup() {
+        assert!(diagnostic("OS", "Windows_NT"));
+        assert!(!diagnostic("OS", "other"));
+        assert!(diagnostic("NUMBER_OF_PROCESSORS", "32"));
+        assert!(!diagnostic("NUMBER_OF_PROCESSORS", "0"));
+        assert!(!diagnostic("NUMBER_OF_PROCESSORS", "1e9"));
+        assert!(!diagnostic("OTHER", "AMD64"));
+        assert!(env(Some("NUL\0field")).is_err());
+        assert!(env(Some("FAKE=VALUE")).is_err());
         // PATH is set in every test environment we support.
         let v = env(Some("PATH")).unwrap();
-        assert_eq!(v["present"], json!(true), "{v}");
+        assert_eq!(v["present"], true);
+        assert_eq!(v["redacted"], true);
+        assert!(v["value"] == MASK);
         let v = env(Some("JOONS_EXEC_NO_SUCH_VAR_XYZ")).unwrap();
         assert_eq!(v["present"], json!(false), "{v}");
     }

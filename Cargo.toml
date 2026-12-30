@@ -1,6 +1,6 @@
 [package]
 name = "joons-exec"
-version = "0.1.0+261219"
+version = "0.1.0+261230"
 edition = "2024"
 publish = false
 license = "MIT"
@@ -16,6 +16,9 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "rt", "macros", "process", "time", "io-util", "sync", "fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_Console"] }
 
 [dev-dependencies]
 assert_cmd = "2"
